@@ -23,6 +23,7 @@ state_lock = threading.Lock()
 current_file = None
 tv_position_ms = 0
 tv_state = "IDLE"
+current_atrack = 0
 
 playback_lock = threading.Lock()
 decoder_start_pos_ms = 0
@@ -92,7 +93,7 @@ def get_playback_pos_ms():
 
 
 def udp_thread():
-    global current_file, tv_position_ms, tv_state, resync_target_ms
+    global current_file, tv_position_ms, tv_state, resync_target_ms, current_atrack
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind(('0.0.0.0', UDP_PORT))
@@ -105,19 +106,29 @@ def udp_thread():
             local = smb_to_local(msg.get('file', ''))
             pos = msg.get('pos', 0)
             st = msg.get('state', 'IDLE')
+            atrack = msg.get('atrack', -1)
 
             with state_lock:
                 prev_file = current_file
                 prev_state = tv_state
+                prev_atrack = current_atrack
                 current_file = local
                 tv_position_ms = pos
                 tv_state = st
+                if atrack >= 0:
+                    current_atrack = atrack
 
             if local != prev_file:
                 buffer_clear()
                 file_changed.set()
                 resync_requested.clear()
                 print(f"[SYNC] file: {local} @ {pos}ms {st}")
+                continue
+
+            if current_atrack != prev_atrack:
+                buffer_clear()
+                file_changed.set()
+                print(f"[SYNC] audio track {prev_atrack} -> {current_atrack}")
                 continue
 
             if prev_state != st:
@@ -178,14 +189,16 @@ def decoder_thread():
     resampler = None
     decoder = None
     current_path = None
+    current_atrack_local = -1
 
     while not stop_event.is_set():
         with state_lock:
             path = current_file
             target_ms = tv_position_ms
             st = tv_state
+            atrack = current_atrack
 
-        if path != current_path:
+        if path != current_path or atrack != current_atrack_local:
             if container:
                 try: container.close()
                 except: pass
@@ -196,6 +209,7 @@ def decoder_thread():
             if not path or not os.path.exists(path):
                 if path:
                     print(f"[DEC] not found: {path}")
+                current_atrack_local = -1
                 time.sleep(0.3)
                 continue
 
@@ -205,7 +219,11 @@ def decoder_thread():
             print(f"[DEC] opening {path} @ {seek_ms}ms (lead {AUDIO_LEAD_MS})")
             try:
                 container = av.open(path)
-                stream = container.streams.audio[0]
+                audio_streams = container.streams.audio
+                if atrack < 0 or atrack >= len(audio_streams):
+                    print(f"[DEC] atrack {atrack} out of range ({len(audio_streams)} streams), using 0")
+                    atrack = 0
+                stream = audio_streams[atrack]
                 resampler = av.AudioResampler(format='fltp', layout='stereo', rate=SAMPLE_RATE)
                 decoder, first_arr, first_pts_ms = do_seek_to_target(
                     container, stream, resampler, seek_ms)
@@ -218,8 +236,9 @@ def decoder_thread():
                     buffer_push(first_arr)
 
                 current_path = path
+                current_atrack_local = atrack
                 file_changed.clear()
-                print(f"[DEC] ready @ {first_pts_ms}ms")
+                print(f"[DEC] ready @ {first_pts_ms}ms atrack={atrack}")
             except Exception as e:
                 print(f"[DEC] open error: {e}")
                 if container:
@@ -227,6 +246,7 @@ def decoder_thread():
                     except: pass
                     container = None
                 current_path = None
+                current_atrack_local = -1
                 time.sleep(0.5)
             continue
 
@@ -251,6 +271,7 @@ def decoder_thread():
                     except: pass
                     container = None
                 current_path = None
+                current_atrack_local = -1
             continue
 
         if st != "PLAY":
@@ -262,6 +283,7 @@ def decoder_thread():
             with state_lock:
                 if tv_state != "PLAY": break
                 if current_file != current_path: break
+                if current_atrack != current_atrack_local: break
             if resync_requested.is_set(): break
 
         try:
@@ -330,7 +352,7 @@ def audio_callback(outdata, frames, time_info, status):
 
 
 def main():
-    print("=== Audio Sync Receiver v6 ===")
+    print("=== Audio Sync Receiver v7 ===")
     print(f"Маппинг: {SMB_PREFIX}* -> {LOCAL_PREFIX}*")
     print(f"Компенсация задержки: {AUDIO_LEAD_MS}ms")
 
