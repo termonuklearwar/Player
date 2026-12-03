@@ -25,6 +25,7 @@ public class AudioSyncSender {
     // Очередь сообщений для отправки в фоне
     private final BlockingQueue<byte[]> queue = new ArrayBlockingQueue<>(50);
     private Thread senderThread;
+    private final Object sendLock = new Object();
 
     public AudioSyncSender(String host, int port) {
         this.host = host;
@@ -88,8 +89,11 @@ public class AudioSyncSender {
                 if (data == null) continue;
                 if (socket == null || addr == null) break;
 
-                DatagramPacket packet = new DatagramPacket(data, data.length, addr, port);
-                socket.send(packet);
+                synchronized (sendLock) {
+                    if (!running || socket == null || socket.isClosed()) break;
+                    DatagramPacket packet = new DatagramPacket(data, data.length, addr, port);
+                    socket.send(packet);
+                }
                 Log.e(TAG, "=== sent " + data.length + " bytes");
             } catch (InterruptedException ie) {
                 break;
@@ -105,9 +109,46 @@ public class AudioSyncSender {
         return s.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 
+    /**
+     * Sends the terminal IDLE state synchronously before closing the socket.
+     * This avoids dropping the final command when the background queue is stopped.
+     */
+    public void sendIdleAndStop() {
+        running = false;
+        queue.clear();
+
+        synchronized (sendLock) {
+            try {
+                if (socket != null && !socket.isClosed() && addr != null) {
+                    String json = "{\"file\":\"\",\"pos\":0,\"state\":\"IDLE\"}";
+                    byte[] data = json.getBytes(StandardCharsets.UTF_8);
+                    socket.send(new DatagramPacket(data, data.length, addr, port));
+                    Log.e(TAG, "=== final IDLE sent");
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "=== final IDLE send FAILED", e);
+            } finally {
+                closeSocket();
+            }
+        }
+
+        if (senderThread != null) senderThread.interrupt();
+        senderThread = null;
+        Log.e(TAG, "=== stopped");
+    }
+
     public void stop() {
         running = false;
+        queue.clear();
+        synchronized (sendLock) {
+            closeSocket();
+        }
         if (senderThread != null) senderThread.interrupt();
+        senderThread = null;
+        Log.e(TAG, "=== stopped");
+    }
+
+    private void closeSocket() {
         if (socket != null) {
             try {
                 socket.close();
@@ -115,8 +156,5 @@ public class AudioSyncSender {
         }
         socket = null;
         addr = null;
-        senderThread = null;
-        queue.clear();
-        Log.e(TAG, "=== stopped");
     }
 }
