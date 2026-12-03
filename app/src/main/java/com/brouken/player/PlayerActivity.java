@@ -130,7 +130,8 @@ public class PlayerActivity extends Activity {
     @Override
     public void run() {
         if (audioSyncSender != null && player != null) {
-            audioSyncSender.update(player.getCurrentPosition(), player.isPlaying());
+            audioSyncSender.update(player.getCurrentPosition(), player.isPlaying(),
+                    getSelectedAudioStreamIndex());
             audioSyncSender.send();
             }
         if (audioSyncHandler != null) {
@@ -1893,6 +1894,23 @@ public void onStop() {
                 return true;
         }
         return false;
+    }
+
+    private int getSelectedAudioStreamIndex() {
+        if (player == null) {
+            return 0;
+        }
+
+        int audioStreamIndex = 0;
+        for (Tracks.Group group : player.getCurrentTracks().getGroups()) {
+            if (group.getType() == C.TRACK_TYPE_AUDIO) {
+                if (group.isSelected()) {
+                    return audioStreamIndex;
+                }
+                audioStreamIndex++;
+            }
+        }
+        return 0;
     }
 
     public String getSelectedTrack(final int trackType) {
