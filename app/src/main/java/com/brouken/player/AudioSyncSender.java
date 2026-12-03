@@ -22,6 +22,7 @@ public class AudioSyncSender {
     private String currentFile = "";
     private long currentPos = 0;
     private String currentState = "IDLE";
+    private int currentAudioTrack = 0;
 
     // Очередь сообщений для отправки в фоне
     private final BlockingQueue<byte[]> queue = new ArrayBlockingQueue<>(50);
@@ -54,9 +55,10 @@ public class AudioSyncSender {
         Log.e(TAG, "=== setFile: " + currentFile);
     }
 
-    public void update(long positionMs, boolean playing) {
+    public void update(long positionMs, boolean playing, int audioTrack) {
         this.currentPos = positionMs;
         this.currentState = playing ? "PLAY" : "PAUSE";
+        this.currentAudioTrack = Math.max(0, audioTrack);
         suppressQueuedMessages = false;
     }
 
@@ -71,7 +73,8 @@ public class AudioSyncSender {
     try {
         String json = "{\"file\":\"" + escape(currentFile) + "\","
                 + "\"pos\":" + currentPos + ","
-                + "\"state\":\"" + currentState + "\"}";
+                + "\"state\":\"" + currentState + "\","
+                + "\"atrack\":" + currentAudioTrack + "}";
         byte[] data = json.getBytes(StandardCharsets.UTF_8);
         if (!queue.offer(data)) {
             queue.poll();
