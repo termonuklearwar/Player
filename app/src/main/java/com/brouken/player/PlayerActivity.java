@@ -67,8 +67,6 @@ import androidx.coordinatorlayout.widget.CoordinatorLayout;
 import androidx.core.content.ContextCompat;
 import androidx.documentfile.provider.DocumentFile;
 
-import androidx.media3.common.audio.AudioProcessor;
-
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
 import androidx.media3.common.Format;
@@ -122,8 +120,6 @@ import java.util.concurrent.TimeUnit;
 public class PlayerActivity extends Activity {
 
     private static final String SMB_PC_IP = "192.168.0.105";
-
-    private static final int UDP_AUDIO_PORT = 5004;
 
     private static final int AUDIO_SYNC_PORT = 5005;
 
@@ -1321,11 +1317,9 @@ public void onStop() {
             audioSyncHandler.postDelayed(audioSyncRunnable, 500);
         }
 
-        @SuppressLint("WrongConstant") RenderersFactory renderersFactory = new UdpRenderersFactory(
-        this,
-        new AudioProcessor[] {})
-        
-        .setMapDV7ToHevc(mPrefs.mapDV7ToHevc);
+        @SuppressLint("WrongConstant") RenderersFactory renderersFactory =
+                new DefaultRenderersFactory(this)
+                        .setMapDV7ToHevc(mPrefs.mapDV7ToHevc);
 
         LoadControl loadControl = new DefaultLoadControl.Builder()
         .setBufferDurationsMs(
