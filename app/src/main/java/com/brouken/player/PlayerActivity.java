@@ -792,27 +792,43 @@ public void onStop() {
     playerView.setCustomErrorMessage(null);
     stopService(new Intent(this, PlaybackService.class));
 
-    if (audioSyncHandler != null) {
-        audioSyncHandler.removeCallbacks(audioSyncRunnable);
-    }
-
-    if (audioSyncSender != null) {
-        audioSyncSender.sendIdleAndStop();
-        audioSyncSender = null;
-    }
-
+    stopAudioSync("onStop");
     releasePlayer(false);
 }
+
+    /**
+     * Stop the PC-side audio playback whenever this PlayerActivity is actually
+     * leaving the foreground or finishing. Do not rely on onStop() alone:
+     * some TV launchers / back-navigation paths can finish the activity through
+     * finish() without following the path we previously expected.
+     */
+    private void stopAudioSync(String reason) {
+        Log.i("PlayerActivity", "stopAudioSync requested from " + reason);
+
+        if (audioSyncHandler != null) {
+            audioSyncHandler.removeCallbacks(audioSyncRunnable);
+            audioSyncHandler = null;
+        }
+
+        if (audioSyncSender != null) {
+            audioSyncSender.sendIdleAndStop();
+            audioSyncSender = null;
+        } else {
+            Log.i("PlayerActivity", "stopAudioSync: sender already null");
+        }
+    }
 
     @SuppressLint("GestureBackNavigation")
     @Override
     public void onBackPressed() {
         restorePlayStateAllowed = false;
+        stopAudioSync("onBackPressed");
         super.onBackPressed();
     }
 
     @Override
     public void finish() {
+        stopAudioSync("finish");
         if (intentReturnResult) {
             Intent intent = new Intent("com.mxtech.intent.result.VIEW");
             intent.putExtra(API_END_BY, playbackFinished ? "playback_completion" : "user");
@@ -954,6 +970,9 @@ public void onStop() {
                 }
                 break;
             case KeyEvent.KEYCODE_BACK:
+                Log.i("PlayerActivity", "KEYCODE_BACK: controllerVisible="
+                        + controllerVisible + ", playing="
+                        + (player != null && player.isPlaying()));
                 if (isTvBox) {
                     if (controllerVisible && player != null && player.isPlaying()) {
                         playerView.hideController();
