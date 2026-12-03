@@ -162,7 +162,7 @@ def do_seek_to_target(container, stream, resampler, target_ms):
     container.seek(target_ms * 1000, backward=True)
     decoder = container.decode(stream)
     first_pts_ms = target_ms
-    first_arr = None
+    first_arrays = []
     while True:
         frame = next(decoder)
         if frame.pts is None:
@@ -173,12 +173,14 @@ def do_seek_to_target(container, stream, resampler, target_ms):
             resampled = resampler.resample(frame)
             if not isinstance(resampled, list):
                 resampled = [resampled] if resampled else []
-            if resampled:
-                arr = resampled[0].to_ndarray()
+            for output_frame in resampled:
+                arr = output_frame.to_ndarray()
                 if arr.ndim == 2: arr = arr.T
-                first_arr = np.clip(arr, -1.0, 1.0).astype(np.float32)
+                arr = np.clip(arr, -1.0, 1.0).astype(np.float32)
+                if arr.shape[0] > 0:
+                    first_arrays.append(arr)
             break
-    return decoder, first_arr, first_pts_ms
+    return decoder, first_arrays, first_pts_ms
 
 
 def decoder_thread():
@@ -225,15 +227,15 @@ def decoder_thread():
                     atrack = 0
                 stream = audio_streams[atrack]
                 resampler = av.AudioResampler(format='fltp', layout='stereo', rate=SAMPLE_RATE)
-                decoder, first_arr, first_pts_ms = do_seek_to_target(
+                decoder, first_arrays, first_pts_ms = do_seek_to_target(
                     container, stream, resampler, seek_ms)
 
                 buffer_clear()
                 with playback_lock:
                     decoder_start_pos_ms = first_pts_ms
                     samples_output = 0
-                if first_arr is not None:
-                    buffer_push(first_arr)
+                for arr in first_arrays:
+                    buffer_push(arr)
 
                 current_path = path
                 current_atrack_local = atrack
@@ -255,14 +257,14 @@ def decoder_thread():
             target = resync_target_ms + AUDIO_LEAD_MS
             print(f"[DEC] in-place seek to {target}ms")
             try:
-                decoder, first_arr, first_pts_ms = do_seek_to_target(
+                decoder, first_arrays, first_pts_ms = do_seek_to_target(
                     container, stream, resampler, target)
                 buffer_clear()
                 with playback_lock:
                     decoder_start_pos_ms = first_pts_ms
                     samples_output = 0
-                if first_arr is not None:
-                    buffer_push(first_arr)
+                for arr in first_arrays:
+                    buffer_push(arr)
                 print(f"[DEC] resynced @ {first_pts_ms}ms")
             except Exception as e:
                 print(f"[DEC] resync error: {e}, full reopen")
