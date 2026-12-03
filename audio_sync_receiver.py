@@ -267,15 +267,26 @@ def decoder_thread():
         try:
             frame = next(decoder)
         except StopIteration:
-            print(f"[DEC] EOF")
-            time.sleep(1)
-            current_path = None
+            print("[DEC] EOF")
+            try:
+                if container:
+                    container.close()
+            except Exception:
+                pass
             container = None
+            current_path = None
+            time.sleep(0.2)
             continue
         except Exception as e:
             print(f"[DEC] decode error: {e}")
-            current_path = None
+            try:
+                if container:
+                    container.close()
+            except Exception:
+                pass
             container = None
+            current_path = None
+            time.sleep(0.2)
             continue
 
         try:
@@ -300,9 +311,9 @@ def audio_callback(outdata, frames, time_info, status):
     with state_lock:
         st = tv_state
     if st != "PLAY":
+        # Playback clock must stop while paused/idle; otherwise resume drift grows
+        # for the entire time the TV is paused.
         outdata.fill(0)
-        with playback_lock:
-            samples_output += frames
         return
 
     block = buffer_pull(frames)
