@@ -18,6 +18,7 @@ public class AudioSyncSender {
     private DatagramSocket socket;
     private InetAddress addr;
     private volatile boolean running;
+    private volatile boolean suppressQueuedMessages;
     private String currentFile = "";
     private long currentPos = 0;
     private String currentState = "IDLE";
@@ -56,6 +57,7 @@ public class AudioSyncSender {
     public void update(long positionMs, boolean playing) {
         this.currentPos = positionMs;
         this.currentState = playing ? "PLAY" : "PAUSE";
+        suppressQueuedMessages = false;
     }
 
     public void clear() {
@@ -64,7 +66,7 @@ public class AudioSyncSender {
     }
 
     public void send() {
-    if (!running || socket == null || addr == null) return;
+    if (!running || suppressQueuedMessages || socket == null || addr == null) return;
 
     try {
         String json = "{\"file\":\"" + escape(currentFile) + "\","
@@ -91,6 +93,7 @@ public class AudioSyncSender {
 
                 synchronized (sendLock) {
                     if (!running || socket == null || socket.isClosed()) break;
+                    if (suppressQueuedMessages) continue;
                     DatagramPacket packet = new DatagramPacket(data, data.length, addr, port);
                     socket.send(packet);
                 }
@@ -111,6 +114,7 @@ public class AudioSyncSender {
 
     /** Sends IDLE immediately while keeping the periodic sync sender alive. */
     public void sendIdleNow() {
+        suppressQueuedMessages = true;
         currentFile = "";
         currentPos = 0;
         currentState = "IDLE";
