@@ -67,7 +67,6 @@ import androidx.coordinatorlayout.widget.CoordinatorLayout;
 import androidx.core.content.ContextCompat;
 import androidx.documentfile.provider.DocumentFile;
 
-import androidx.media3.common.audio.AudioProcessor;
 
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
@@ -123,8 +122,6 @@ public class PlayerActivity extends Activity {
 
     private static final String SMB_PC_IP = "192.168.0.105";
 
-    private static final int UDP_AUDIO_PORT = 5004;
-
     private static final int AUDIO_SYNC_PORT = 5005;
 
     private AudioSyncSender audioSyncSender;
@@ -133,7 +130,8 @@ public class PlayerActivity extends Activity {
     @Override
     public void run() {
         if (audioSyncSender != null && player != null) {
-            audioSyncSender.update(player.getCurrentPosition(), player.isPlaying());
+            audioSyncSender.update(player.getCurrentPosition(), player.isPlaying(),
+                    getSelectedAudioStreamIndex());
             audioSyncSender.send();
             }
         if (audioSyncHandler != null) {
@@ -794,32 +792,43 @@ public void onStop() {
     playerView.setCustomErrorMessage(null);
     stopService(new Intent(this, PlaybackService.class));
 
-    if (audioSyncHandler != null) {
-        audioSyncHandler.removeCallbacks(audioSyncRunnable);
-    }
-
-    // Отправляем финальное IDLE-сообщение ПЕРЕД остановкой
-    if (audioSyncSender != null) {
-        audioSyncSender.clear();
-        audioSyncSender.update(0, false);
-        audioSyncSender.send();
-        try { Thread.sleep(300); } catch (InterruptedException ignored) {}
-        audioSyncSender.stop();
-        audioSyncSender = null;
-    }
-
+    stopAudioSync("onStop");
     releasePlayer(false);
 }
+
+    /**
+     * Stop the PC-side audio playback whenever this PlayerActivity is actually
+     * leaving the foreground or finishing. Do not rely on onStop() alone:
+     * some TV launchers / back-navigation paths can finish the activity through
+     * finish() without following the path we previously expected.
+     */
+    private void stopAudioSync(String reason) {
+        Log.i("PlayerActivity", "stopAudioSync requested from " + reason);
+
+        if (audioSyncHandler != null) {
+            audioSyncHandler.removeCallbacks(audioSyncRunnable);
+            audioSyncHandler = null;
+        }
+
+        if (audioSyncSender != null) {
+            audioSyncSender.sendIdleAndStop();
+            audioSyncSender = null;
+        } else {
+            Log.i("PlayerActivity", "stopAudioSync: sender already null");
+        }
+    }
 
     @SuppressLint("GestureBackNavigation")
     @Override
     public void onBackPressed() {
         restorePlayStateAllowed = false;
+        stopAudioSync("onBackPressed");
         super.onBackPressed();
     }
 
     @Override
     public void finish() {
+        stopAudioSync("finish");
         if (intentReturnResult) {
             Intent intent = new Intent("com.mxtech.intent.result.VIEW");
             intent.putExtra(API_END_BY, playbackFinished ? "playback_completion" : "user");
@@ -961,6 +970,9 @@ public void onStop() {
                 }
                 break;
             case KeyEvent.KEYCODE_BACK:
+                Log.i("PlayerActivity", "KEYCODE_BACK: controllerVisible="
+                        + controllerVisible + ", playing="
+                        + (player != null && player.isPlaying()));
                 if (isTvBox) {
                     if (controllerVisible && player != null && player.isPlaying()) {
                         playerView.hideController();
@@ -1313,9 +1325,6 @@ public void onStop() {
         DefaultExtractorsFactory extractorsFactory = new DefaultExtractorsFactory()
                 .setTsExtractorFlags(DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS)
                 .setTsExtractorTimestampSearchBytes(1500 * TsExtractor.TS_PACKET_SIZE);
-        
-        UdpAudioProcessor udpAudioProcessor = new UdpAudioProcessor();
-        udpAudioProcessor.setTarget(SMB_PC_IP, UDP_AUDIO_PORT);
 
         // Инициализируем sync-канал
         if (audioSyncSender == null) {
@@ -1325,11 +1334,9 @@ public void onStop() {
             audioSyncHandler.postDelayed(audioSyncRunnable, 500);
         }
 
-        @SuppressLint("WrongConstant") RenderersFactory renderersFactory = new UdpRenderersFactory(
-        this,
-        new AudioProcessor[] { udpAudioProcessor })
-        
-        .setMapDV7ToHevc(mPrefs.mapDV7ToHevc);
+        @SuppressLint("WrongConstant") RenderersFactory renderersFactory =
+                new DefaultRenderersFactory(this)
+                        .setMapDV7ToHevc(mPrefs.mapDV7ToHevc);
 
         LoadControl loadControl = new DefaultLoadControl.Builder()
         .setBufferDurationsMs(
@@ -1728,6 +1735,9 @@ public void onStop() {
             if (error instanceof ExoPlaybackException) {
                 final ExoPlaybackException exoPlaybackException = (ExoPlaybackException) error;
                 if (exoPlaybackException.type == ExoPlaybackException.TYPE_SOURCE) {
+                    if (audioSyncSender != null) {
+                        audioSyncSender.sendIdleNow();
+                    }
                     releasePlayer(false);
                     return;
                 }
@@ -1903,6 +1913,23 @@ public void onStop() {
                 return true;
         }
         return false;
+    }
+
+    private int getSelectedAudioStreamIndex() {
+        if (player == null) {
+            return 0;
+        }
+
+        int audioStreamIndex = 0;
+        for (Tracks.Group group : player.getCurrentTracks().getGroups()) {
+            if (group.getType() == C.TRACK_TYPE_AUDIO) {
+                if (group.isSelected()) {
+                    return audioStreamIndex;
+                }
+                audioStreamIndex++;
+            }
+        }
+        return 0;
     }
 
     public String getSelectedTrack(final int trackType) {
