@@ -73,7 +73,7 @@ public class SmbDataSource extends BaseDataSource {
     private volatile IOException readError;
     private boolean transferStartedCalled;
 
-    private BlockingQueue<byte[]> queue;
+    private volatile BlockingQueue<byte[]> queue;
     private Thread schedulerThread;
     private final AtomicBoolean running = new AtomicBoolean(false);
 
