@@ -141,27 +141,37 @@ public class AudioSyncSender {
      * This avoids dropping the final command when the background queue is stopped.
      */
     public void sendIdleAndStop() {
+        // Stop periodic updates immediately, but never perform UDP I/O on the UI thread.
         running = false;
+        suppressQueuedMessages = true;
         queue.clear();
 
-        synchronized (sendLock) {
-            try {
-                if (socket != null && !socket.isClosed() && addr != null) {
-                    String json = "{\"file\":\"\",\"pos\":0,\"state\":\"IDLE\"}";
-                    byte[] data = json.getBytes(StandardCharsets.UTF_8);
-                    socket.send(new DatagramPacket(data, data.length, addr, port));
-                    Log.e(TAG, "=== final IDLE sent");
+        final DatagramSocket socketToClose = socket;
+        final InetAddress addressToUse = addr;
+        Thread finalSender = new Thread(() -> {
+            synchronized (sendLock) {
+                try {
+                    if (socketToClose != null && !socketToClose.isClosed() && addressToUse != null) {
+                        String json = "{\\"file\\":\\"\\",\\"pos\\":0,\\"state\\":\\"IDLE\\"}";
+                        byte[] data = json.getBytes(StandardCharsets.UTF_8);
+                        socketToClose.send(new DatagramPacket(data, data.length, addressToUse, port));
+                        Log.i(TAG, "=== final IDLE sent asynchronously");
+                    } else {
+                        Log.w(TAG, "=== final IDLE skipped: socket unavailable");
+                    }
+                } catch (Exception e) {
+                    Log.e(TAG, "=== final IDLE send FAILED asynchronously", e);
+                } finally {
+                    closeSocket();
                 }
-            } catch (Exception e) {
-                Log.e(TAG, "=== final IDLE send FAILED", e);
-            } finally {
-                closeSocket();
             }
-        }
-
-        if (senderThread != null) senderThread.interrupt();
-        senderThread = null;
-        Log.e(TAG, "=== stopped");
+            if (senderThread != null) senderThread.interrupt();
+            senderThread = null;
+            Log.i(TAG, "=== stopped after final IDLE attempt");
+        }, "AudioSyncFinalIdle");
+        finalSender.setDaemon(true);
+        finalSender.start();
+        Log.i(TAG, "=== final IDLE queued on background thread");
     }
 
     public void stop() {
