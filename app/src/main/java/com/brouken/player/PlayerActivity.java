@@ -798,13 +798,8 @@ public void onStop() {
         audioSyncHandler.removeCallbacks(audioSyncRunnable);
     }
 
-    // Отправляем финальное IDLE-сообщение ПЕРЕД остановкой
     if (audioSyncSender != null) {
-        audioSyncSender.clear();
-        audioSyncSender.update(0, false);
-        audioSyncSender.send();
-        try { Thread.sleep(300); } catch (InterruptedException ignored) {}
-        audioSyncSender.stop();
+        audioSyncSender.sendIdleAndStop();
         audioSyncSender = null;
     }
 
@@ -1314,8 +1309,9 @@ public void onStop() {
                 .setTsExtractorFlags(DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS)
                 .setTsExtractorTimestampSearchBytes(1500 * TsExtractor.TS_PACKET_SIZE);
         
-        UdpAudioProcessor udpAudioProcessor = new UdpAudioProcessor();
-        udpAudioProcessor.setTarget(SMB_PC_IP, UDP_AUDIO_PORT);
+        // PC воспроизводит локальный файл самостоятельно по командам синхронизации.
+        // Передача PCM с телевизора на порт 5004 не используется Python-приёмником.
+
 
         // Инициализируем sync-канал
         if (audioSyncSender == null) {
@@ -1327,7 +1323,7 @@ public void onStop() {
 
         @SuppressLint("WrongConstant") RenderersFactory renderersFactory = new UdpRenderersFactory(
         this,
-        new AudioProcessor[] { udpAudioProcessor })
+        new AudioProcessor[] {})
         
         .setMapDV7ToHevc(mPrefs.mapDV7ToHevc);
 
