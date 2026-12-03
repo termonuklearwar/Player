@@ -1718,6 +1718,9 @@ public void onStop() {
             if (error instanceof ExoPlaybackException) {
                 final ExoPlaybackException exoPlaybackException = (ExoPlaybackException) error;
                 if (exoPlaybackException.type == ExoPlaybackException.TYPE_SOURCE) {
+                    if (audioSyncSender != null) {
+                        audioSyncSender.sendIdleNow();
+                    }
                     releasePlayer(false);
                     return;
                 }
