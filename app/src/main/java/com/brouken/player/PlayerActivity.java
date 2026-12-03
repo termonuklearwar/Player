@@ -67,7 +67,6 @@ import androidx.coordinatorlayout.widget.CoordinatorLayout;
 import androidx.core.content.ContextCompat;
 import androidx.documentfile.provider.DocumentFile;
 
-import androidx.media3.common.audio.AudioProcessor;
 
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
@@ -123,12 +122,9 @@ public class PlayerActivity extends Activity {
 
     private static final String SMB_PC_IP = "192.168.0.105";
 
-    private static final int UDP_AUDIO_PORT = 5004;
-
     private static final int AUDIO_SYNC_PORT = 5005;
 
     private AudioSyncSender audioSyncSender;
-    private UdpAudioProcessor udpAudioProcessor;
     private android.os.Handler audioSyncHandler;
     private final Runnable audioSyncRunnable = new Runnable() {
     @Override
@@ -1262,10 +1258,6 @@ public void onStop() {
 
 
     public void initializePlayer() {
-        if (udpAudioProcessor != null) {
-            udpAudioProcessor.stop();
-            udpAudioProcessor = null;
-        }
         boolean isNetworkUri = Utils.isSupportedNetworkUri(mPrefs.mediaUri);
         haveMedia = mPrefs.mediaUri != null;
 
@@ -1314,10 +1306,6 @@ public void onStop() {
                 .setTsExtractorFlags(DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS)
                 .setTsExtractorTimestampSearchBytes(1500 * TsExtractor.TS_PACKET_SIZE);
 
-        udpAudioProcessor = new UdpAudioProcessor();
-        udpAudioProcessor.setTarget(SMB_PC_IP, UDP_AUDIO_PORT);
-
-
         // Инициализируем sync-канал
         if (audioSyncSender == null) {
             audioSyncSender = new AudioSyncSender(SMB_PC_IP, AUDIO_SYNC_PORT);
@@ -1326,10 +1314,9 @@ public void onStop() {
             audioSyncHandler.postDelayed(audioSyncRunnable, 500);
         }
 
-        @SuppressLint("WrongConstant") RenderersFactory renderersFactory = new UdpRenderersFactory(
-                this,
-                new AudioProcessor[] { udpAudioProcessor })
-                .setMapDV7ToHevc(mPrefs.mapDV7ToHevc);
+        @SuppressLint("WrongConstant") RenderersFactory renderersFactory =
+                new DefaultRenderersFactory(this)
+                        .setMapDV7ToHevc(mPrefs.mapDV7ToHevc);
 
         LoadControl loadControl = new DefaultLoadControl.Builder()
         .setBufferDurationsMs(
@@ -1562,10 +1549,6 @@ public void onStop() {
             player.clearMediaItems();
             player.release();
             player = null;
-        }
-        if (udpAudioProcessor != null) {
-            udpAudioProcessor.stop();
-            udpAudioProcessor = null;
         }
         titleView.setVisibility(View.GONE);
         updateButtons(false);
