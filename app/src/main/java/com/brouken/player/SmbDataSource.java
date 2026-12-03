@@ -182,6 +182,8 @@ public class SmbDataSource extends BaseDataSource {
     }
 
     private void schedulerLoop(long startPos) {
+        final BlockingQueue<byte[]> outputQueue = queue;
+        if (outputQueue == null) return;
         long pos = startPos;
         Log.e(TAG, "!!! scheduler start at " + pos);
 
@@ -245,7 +247,7 @@ public class SmbDataSource extends BaseDataSource {
                     }
 
                     while (running.get()) {
-                        if (queue.offer(data, 200, TimeUnit.MILLISECONDS)) break;
+                        if (outputQueue.offer(data, 200, TimeUnit.MILLISECONDS)) break;
                     }
                     if (!running.get()) return;
                     totalBytes += data.length;
@@ -301,9 +303,10 @@ public class SmbDataSource extends BaseDataSource {
             currentBlockPos = 0;
 
             while (currentBlock == null) {
-                if (queue != null) {
+                BlockingQueue<byte[]> inputQueue = queue;
+                if (inputQueue != null) {
                     try {
-                        currentBlock = queue.poll(1, TimeUnit.SECONDS);
+                        currentBlock = inputQueue.poll(1, TimeUnit.SECONDS);
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                         throw new IOException("Interrupted while waiting for SMB data", e);
