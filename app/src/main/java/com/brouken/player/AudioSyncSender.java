@@ -153,7 +153,8 @@ public class AudioSyncSender {
             synchronized (sendLock) {
                 try {
                     if (socketToClose != null && !socketToClose.isClosed() && addressToUse != null) {
-                        String json = "{\\"file\\":\\"\\",\\"pos\\":0,\\"state\\":\\"IDLE\\"}";
+                        String q = String.valueOf((char) 34);
+                        String json = "{" + q + "file" + q + ":" + q + q + "," + q + "pos" + q + ":0," + q + "state" + q + ":" + q + "IDLE" + q + "}";
                         byte[] data = json.getBytes(StandardCharsets.UTF_8);
                         socketToClose.send(new DatagramPacket(data, data.length, addressToUse, port));
                         Log.i(TAG, "=== final IDLE sent asynchronously");
