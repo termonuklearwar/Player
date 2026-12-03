@@ -109,6 +109,26 @@ public class AudioSyncSender {
         return s.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 
+    /** Sends IDLE immediately while keeping the periodic sync sender alive. */
+    public void sendIdleNow() {
+        currentFile = "";
+        currentPos = 0;
+        currentState = "IDLE";
+        queue.clear();
+        synchronized (sendLock) {
+            try {
+                if (running && socket != null && !socket.isClosed() && addr != null) {
+                    String json = "{\"file\":\"\",\"pos\":0,\"state\":\"IDLE\"}";
+                    byte[] data = json.getBytes(StandardCharsets.UTF_8);
+                    socket.send(new DatagramPacket(data, data.length, addr, port));
+                    Log.e(TAG, "=== IDLE sent");
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "=== IDLE send FAILED", e);
+            }
+        }
+    }
+
     /**
      * Sends the terminal IDLE state synchronously before closing the socket.
      * This avoids dropping the final command when the background queue is stopped.
