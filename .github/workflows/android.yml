@@ -2,7 +2,7 @@ name: Android CI
 
 on:
   push:
-    branches: [master]
+    branches: [master, 'fix/**']
   pull_request:
     branches: [master]
 
@@ -23,3 +23,11 @@ jobs:
         run: chmod +x gradlew
       - name: Build with Gradle
         run: ./gradlew build
+
+      - name: Upload debug APKs
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: player-debug-apks
+          path: app/build/outputs/apk/*/debug/*.apk
+          if-no-files-found: warn

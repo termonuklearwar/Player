@@ -23,6 +23,7 @@ state_lock = threading.Lock()
 current_file = None
 tv_position_ms = 0
 tv_state = "IDLE"
+current_atrack = 0
 
 playback_lock = threading.Lock()
 decoder_start_pos_ms = 0
@@ -92,7 +93,7 @@ def get_playback_pos_ms():
 
 
 def udp_thread():
-    global current_file, tv_position_ms, tv_state, resync_target_ms
+    global current_file, tv_position_ms, tv_state, resync_target_ms, current_atrack
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind(('0.0.0.0', UDP_PORT))
@@ -105,19 +106,29 @@ def udp_thread():
             local = smb_to_local(msg.get('file', ''))
             pos = msg.get('pos', 0)
             st = msg.get('state', 'IDLE')
+            atrack = msg.get('atrack', -1)
 
             with state_lock:
                 prev_file = current_file
                 prev_state = tv_state
+                prev_atrack = current_atrack
                 current_file = local
                 tv_position_ms = pos
                 tv_state = st
+                if atrack >= 0:
+                    current_atrack = atrack
 
             if local != prev_file:
                 buffer_clear()
                 file_changed.set()
                 resync_requested.clear()
                 print(f"[SYNC] file: {local} @ {pos}ms {st}")
+                continue
+
+            if current_atrack != prev_atrack:
+                buffer_clear()
+                file_changed.set()
+                print(f"[SYNC] audio track {prev_atrack} -> {current_atrack}")
                 continue
 
             if prev_state != st:
@@ -151,7 +162,7 @@ def do_seek_to_target(container, stream, resampler, target_ms):
     container.seek(target_ms * 1000, backward=True)
     decoder = container.decode(stream)
     first_pts_ms = target_ms
-    first_arr = None
+    first_arrays = []
     while True:
         frame = next(decoder)
         if frame.pts is None:
@@ -162,12 +173,14 @@ def do_seek_to_target(container, stream, resampler, target_ms):
             resampled = resampler.resample(frame)
             if not isinstance(resampled, list):
                 resampled = [resampled] if resampled else []
-            if resampled:
-                arr = resampled[0].to_ndarray()
+            for output_frame in resampled:
+                arr = output_frame.to_ndarray()
                 if arr.ndim == 2: arr = arr.T
-                first_arr = np.clip(arr, -1.0, 1.0).astype(np.float32)
+                arr = np.clip(arr, -1.0, 1.0).astype(np.float32)
+                if arr.shape[0] > 0:
+                    first_arrays.append(arr)
             break
-    return decoder, first_arr, first_pts_ms
+    return decoder, first_arrays, first_pts_ms
 
 
 def decoder_thread():
@@ -178,14 +191,16 @@ def decoder_thread():
     resampler = None
     decoder = None
     current_path = None
+    current_atrack_local = -1
 
     while not stop_event.is_set():
         with state_lock:
             path = current_file
             target_ms = tv_position_ms
             st = tv_state
+            atrack = current_atrack
 
-        if path != current_path:
+        if path != current_path or atrack != current_atrack_local:
             if container:
                 try: container.close()
                 except: pass
@@ -196,6 +211,7 @@ def decoder_thread():
             if not path or not os.path.exists(path):
                 if path:
                     print(f"[DEC] not found: {path}")
+                current_atrack_local = -1
                 time.sleep(0.3)
                 continue
 
@@ -205,21 +221,26 @@ def decoder_thread():
             print(f"[DEC] opening {path} @ {seek_ms}ms (lead {AUDIO_LEAD_MS})")
             try:
                 container = av.open(path)
-                stream = container.streams.audio[0]
+                audio_streams = container.streams.audio
+                if atrack < 0 or atrack >= len(audio_streams):
+                    print(f"[DEC] atrack {atrack} out of range ({len(audio_streams)} streams), using 0")
+                    atrack = 0
+                stream = audio_streams[atrack]
                 resampler = av.AudioResampler(format='fltp', layout='stereo', rate=SAMPLE_RATE)
-                decoder, first_arr, first_pts_ms = do_seek_to_target(
+                decoder, first_arrays, first_pts_ms = do_seek_to_target(
                     container, stream, resampler, seek_ms)
 
                 buffer_clear()
                 with playback_lock:
                     decoder_start_pos_ms = first_pts_ms
                     samples_output = 0
-                if first_arr is not None:
-                    buffer_push(first_arr)
+                for arr in first_arrays:
+                    buffer_push(arr)
 
                 current_path = path
+                current_atrack_local = atrack
                 file_changed.clear()
-                print(f"[DEC] ready @ {first_pts_ms}ms")
+                print(f"[DEC] ready @ {first_pts_ms}ms atrack={atrack}")
             except Exception as e:
                 print(f"[DEC] open error: {e}")
                 if container:
@@ -227,6 +248,7 @@ def decoder_thread():
                     except: pass
                     container = None
                 current_path = None
+                current_atrack_local = -1
                 time.sleep(0.5)
             continue
 
@@ -235,14 +257,14 @@ def decoder_thread():
             target = resync_target_ms + AUDIO_LEAD_MS
             print(f"[DEC] in-place seek to {target}ms")
             try:
-                decoder, first_arr, first_pts_ms = do_seek_to_target(
+                decoder, first_arrays, first_pts_ms = do_seek_to_target(
                     container, stream, resampler, target)
                 buffer_clear()
                 with playback_lock:
                     decoder_start_pos_ms = first_pts_ms
                     samples_output = 0
-                if first_arr is not None:
-                    buffer_push(first_arr)
+                for arr in first_arrays:
+                    buffer_push(arr)
                 print(f"[DEC] resynced @ {first_pts_ms}ms")
             except Exception as e:
                 print(f"[DEC] resync error: {e}, full reopen")
@@ -251,6 +273,7 @@ def decoder_thread():
                     except: pass
                     container = None
                 current_path = None
+                current_atrack_local = -1
             continue
 
         if st != "PLAY":
@@ -262,20 +285,32 @@ def decoder_thread():
             with state_lock:
                 if tv_state != "PLAY": break
                 if current_file != current_path: break
+                if current_atrack != current_atrack_local: break
             if resync_requested.is_set(): break
 
         try:
             frame = next(decoder)
         except StopIteration:
-            print(f"[DEC] EOF")
-            time.sleep(1)
-            current_path = None
+            print("[DEC] EOF")
+            try:
+                if container:
+                    container.close()
+            except Exception:
+                pass
             container = None
+            current_path = None
+            time.sleep(0.2)
             continue
         except Exception as e:
             print(f"[DEC] decode error: {e}")
-            current_path = None
+            try:
+                if container:
+                    container.close()
+            except Exception:
+                pass
             container = None
+            current_path = None
+            time.sleep(0.2)
             continue
 
         try:
@@ -300,9 +335,9 @@ def audio_callback(outdata, frames, time_info, status):
     with state_lock:
         st = tv_state
     if st != "PLAY":
+        # Playback clock must stop while paused/idle; otherwise resume drift grows
+        # for the entire time the TV is paused.
         outdata.fill(0)
-        with playback_lock:
-            samples_output += frames
         return
 
     block = buffer_pull(frames)
@@ -319,7 +354,7 @@ def audio_callback(outdata, frames, time_info, status):
 
 
 def main():
-    print("=== Audio Sync Receiver v6 ===")
+    print("=== Audio Sync Receiver v7 ===")
     print(f"Маппинг: {SMB_PREFIX}* -> {LOCAL_PREFIX}*")
     print(f"Компенсация задержки: {AUDIO_LEAD_MS}ms")
 
