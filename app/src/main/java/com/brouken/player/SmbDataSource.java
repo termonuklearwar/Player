@@ -235,7 +235,8 @@ public class SmbDataSource extends BaseDataSource {
                         return;
                     } catch (TimeoutException e) {
                         cancelFutures(futures);
-                        readError = new IOException("SMB block read timed out after 120 seconds", e);
+                        readError = new IOException("SMB block read timed out after " +
+                                SMB_FUTURE_TIMEOUT_SECONDS + " seconds", e);
                         Log.e(TAG, "!!! future " + i + " timed out", e);
                         running.set(false);
                         return;
@@ -352,6 +353,7 @@ public class SmbDataSource extends BaseDataSource {
         if (currentBlock == null || currentBlockPos >= currentBlock.length) {
             currentBlock = null;
             currentBlockPos = 0;
+            long lastQueueWaitLogNanos = 0;
 
             while (currentBlock == null) {
                 BlockingQueue<byte[]> inputQueue = queue;
@@ -373,6 +375,13 @@ public class SmbDataSource extends BaseDataSource {
                 }
                 if (!opened) {
                     throw new IOException("SMB source was closed while reading");
+                }
+                long nowNanos = System.nanoTime();
+                if (nowNanos - lastQueueWaitLogNanos >= TimeUnit.SECONDS.toNanos(5)) {
+                    Log.w(TAG, "!!! SMB queue empty; schedulerFinished=" + schedulerFinished
+                            + " running=" + running.get()
+                            + " readError=" + (readError != null));
+                    lastQueueWaitLogNanos = nowNanos;
                 }
             }
 
@@ -463,14 +472,10 @@ public class SmbDataSource extends BaseDataSource {
                 (closingScheduler != null && closingScheduler.isAlive()) ||
                 (closingExecutor != null && !closingExecutor.isTerminated());
 
-        if (cleanupPending) {
-            Thread cleanupThread = new Thread(cleanup, "SmbCleanup");
-            cleanupThread.setDaemon(true);
-            cleanupThread.start();
-            Log.w(TAG, "!!! SMB cleanup deferred until read workers stop");
-        } else {
-            cleanup.run();
-        }
+        Thread cleanupThread = new Thread(cleanup, "SmbCleanup");
+        cleanupThread.setDaemon(true);
+        cleanupThread.start();
+        Log.e(TAG, "!!! SMB cleanup scheduled in background");
     }
 
     private void closeReaderResources(Reader[] resources) {
