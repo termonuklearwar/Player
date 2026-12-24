@@ -209,7 +209,9 @@ public class SmbDataSource extends BaseDataSource {
 
                 for (int i = 0; i < count; i++) {
                     if (!running.get()) return;
-                    final Reader r = activeReaders[i];
+                    // Reader 1 supplies the first block; observed long reads have repeatedly come from reader 0.
+                    // Enqueue the earliest block before waiting for reader 0's following block.
+                    final Reader r = activeReaders[(i + 1) % NUM_READERS];
                     final long readPos = pos + (long) i * READ_BLOCK_SIZE;
                     final int len = (int) Math.min(READ_BLOCK_SIZE, fileSize - readPos);
                     futures[i] = workerExecutor.submit(() -> readFromReader(r, readPos, len));
