@@ -24,6 +24,8 @@ import com.hierynomus.smbj.share.File;
 
 import java.io.IOException;
 import java.util.EnumSet;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutorService;
@@ -63,9 +65,21 @@ public class SmbDataSource extends BaseDataSource {
         int id;
     }
 
+    private static class PendingRead {
+        final Future<byte[]> future;
+        final long position;
+        final int expectedLength;
+
+        PendingRead(Future<byte[]> future, long position, int expectedLength) {
+            this.future = future;
+            this.position = position;
+            this.expectedLength = expectedLength;
+        }
+    }
+
     private Reader[] readers = new Reader[NUM_READERS];
     private SmbConfig config;
-    private ExecutorService executor;
+    private ExecutorService[] readerExecutors = new ExecutorService[NUM_READERS];
 
     private Uri uri;
     private long fileSize;
@@ -127,7 +141,11 @@ public class SmbDataSource extends BaseDataSource {
             bytesRemaining = Math.max(0, fileSize - position);
 
             queue = new ArrayBlockingQueue<>(PREFETCH_QUEUE_SIZE);
-            executor = Executors.newFixedThreadPool(NUM_READERS);
+            readerExecutors = new ExecutorService[NUM_READERS];
+            for (int i = 0; i < NUM_READERS; i++) {
+                // Each SMB file handle is used by only one worker thread at a time.
+                readerExecutors[i] = Executors.newSingleThreadExecutor();
+            }
 
             transferStarted(dataSpec);
             transferStartedCalled = true;
@@ -189,107 +207,120 @@ public class SmbDataSource extends BaseDataSource {
 
     private void schedulerLoop(long startPos) {
         final BlockingQueue<byte[]> outputQueue = queue;
-        final ExecutorService workerExecutor = executor;
+        final ExecutorService[] workerExecutors = readerExecutors;
         final Reader[] activeReaders = readers;
-        if (outputQueue == null || workerExecutor == null) return;
-        long pos = startPos;
-        Future<byte[]>[] pendingFutures = null;
-        Log.e(TAG, "!!! scheduler start at " + pos + " readers=" + NUM_READERS);
+        if (outputQueue == null || workerExecutors == null) {
+            schedulerFinished = true;
+            return;
+        }
+
+        long nextPosition = startPos;
+        int nextBlockIndex = 0;
+        List<PendingRead> pendingReads = new ArrayList<>();
+        long reportStarted = System.nanoTime();
+        int reportBytes = 0;
+        int reportBlocks = 0;
+        Log.e(TAG, "!!! scheduler start at " + nextPosition
+                + " readers=" + NUM_READERS + " prefetch=" + PREFETCH_QUEUE_SIZE);
 
         try {
-            while (running.get() && pos < fileSize) {
-                int count = (int) Math.min(NUM_READERS,
-                        (fileSize - pos + READ_BLOCK_SIZE - 1) / READ_BLOCK_SIZE);
-                if (count <= 0) break;
+            while (running.get() && (nextPosition < fileSize || !pendingReads.isEmpty())) {
+                // Keep a rolling window of reads in flight. Separate single-thread executors
+                // ensure that each SMB File handle is accessed serially, while the two
+                // independent SMB sessions can make progress concurrently.
+                while (running.get() && nextPosition < fileSize
+                        && pendingReads.size() < PREFETCH_QUEUE_SIZE) {
+                    final int readerIndex = (nextBlockIndex + 1) % NUM_READERS;
+                    final Reader reader = activeReaders[readerIndex];
+                    final long blockPosition = nextPosition;
+                    final int blockLength = (int) Math.min(READ_BLOCK_SIZE, fileSize - blockPosition);
 
-                Future<byte[]>[] futures = new Future[count];
-                pendingFutures = futures;
-                long batchStart = System.nanoTime();
-                int totalBytes = 0;
+                    Future<byte[]> future = workerExecutors[readerIndex].submit(
+                            () -> readFromReader(reader, blockPosition, blockLength));
+                    pendingReads.add(new PendingRead(future, blockPosition, blockLength));
 
-                for (int i = 0; i < count; i++) {
-                    if (!running.get()) return;
-                    // Reader 1 supplies the first block; observed long reads have repeatedly come from reader 0.
-                    // Enqueue the earliest block before waiting for reader 0's following block.
-                    final Reader r = activeReaders[(i + 1) % NUM_READERS];
-                    final long readPos = pos + (long) i * READ_BLOCK_SIZE;
-                    final int len = (int) Math.min(READ_BLOCK_SIZE, fileSize - readPos);
-                    futures[i] = workerExecutor.submit(() -> readFromReader(r, readPos, len));
+                    nextPosition += blockLength;
+                    nextBlockIndex++;
                 }
 
-                for (int i = 0; i < count; i++) {
-                    if (!running.get()) return;
+                if (!running.get() || pendingReads.isEmpty()) break;
 
-                    final byte[] data;
-                    try {
-                        data = futures[i].get(SMB_FUTURE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-                    } catch (InterruptedException e) {
-                        cancelFutures(futures);
-                        Thread.currentThread().interrupt();
-                        if (running.get()) {
-                            readError = new IOException("SMB prefetch interrupted", e);
-                        }
-                        return;
-                    } catch (ExecutionException e) {
-                        cancelFutures(futures);
-                        readError = new IOException("SMB block read failed", e.getCause());
-                        Log.e(TAG, "!!! future " + i + " failed", e.getCause());
-                        running.set(false);
-                        return;
-                    } catch (TimeoutException e) {
-                        cancelFutures(futures);
-                        readError = new IOException("SMB block read timed out after " +
-                                SMB_FUTURE_TIMEOUT_SECONDS + " seconds", e);
-                        Log.e(TAG, "!!! future " + i + " timed out", e);
-                        running.set(false);
-                        return;
+                // Publish completed reads strictly in file order, regardless of which
+                // SMB session finished first.
+                PendingRead next = pendingReads.remove(0);
+                final byte[] data;
+                try {
+                    data = next.future.get(SMB_FUTURE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    next.future.cancel(true);
+                    cancelPendingReads(pendingReads);
+                    Thread.currentThread().interrupt();
+                    if (running.get()) {
+                        readError = new IOException("SMB prefetch interrupted", e);
                     }
-
-                    if (data == null || data.length == 0) {
-                        cancelFutures(futures);
-                        readError = new IOException("SMB returned an empty block at " +
-                                (pos + (long) i * READ_BLOCK_SIZE));
-                        running.set(false);
-                        return;
-                    }
-
-                    final int expectedLength = (int) Math.min(READ_BLOCK_SIZE,
-                            fileSize - (pos + (long) i * READ_BLOCK_SIZE));
-                    if (data.length != expectedLength) {
-                        cancelFutures(futures);
-                        readError = new IOException("Short SMB block at " +
-                                (pos + (long) i * READ_BLOCK_SIZE) + ": expected " +
-                                expectedLength + ", received " + data.length);
-                        running.set(false);
-                        return;
-                    }
-
-                    while (running.get()) {
-                        if (outputQueue.offer(data, 200, TimeUnit.MILLISECONDS)) break;
-                    }
-                    if (!running.get()) {
-                        cancelFutures(futures);
-                        return;
-                    }
-                    totalBytes += data.length;
+                    return;
+                } catch (ExecutionException e) {
+                    cancelPendingReads(pendingReads);
+                    readError = new IOException("SMB block read failed at "
+                            + next.position, e.getCause());
+                    Log.e(TAG, "!!! prefetch block failed at " + next.position, e.getCause());
+                    running.set(false);
+                    return;
+                } catch (TimeoutException e) {
+                    next.future.cancel(true);
+                    cancelPendingReads(pendingReads);
+                    readError = new IOException("SMB block read timed out after "
+                            + SMB_FUTURE_TIMEOUT_SECONDS + " seconds at " + next.position, e);
+                    Log.e(TAG, "!!! prefetch block timed out at " + next.position, e);
+                    running.set(false);
+                    return;
                 }
 
-                long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - batchStart);
-                long speed = (totalBytes / 1024) / Math.max(elapsed, 1);
-                Log.e(TAG, "!!! batch " + count + " = " + totalBytes + "B in " + elapsed
-                        + "ms speed=" + speed + "MB/s queue=" + queue.size());
+                if (data == null || data.length == 0) {
+                    cancelPendingReads(pendingReads);
+                    readError = new IOException("SMB returned an empty block at " + next.position);
+                    running.set(false);
+                    return;
+                }
 
-                pos += totalBytes;
-                pendingFutures = null;
+                if (data.length != next.expectedLength) {
+                    cancelPendingReads(pendingReads);
+                    readError = new IOException("Short SMB block at " + next.position
+                            + ": expected " + next.expectedLength + ", received " + data.length);
+                    running.set(false);
+                    return;
+                }
+
+                while (running.get()) {
+                    if (outputQueue.offer(data, 200, TimeUnit.MILLISECONDS)) break;
+                }
+                if (!running.get()) {
+                    cancelPendingReads(pendingReads);
+                    return;
+                }
+
+                reportBytes += data.length;
+                reportBlocks++;
+                if (reportBlocks >= NUM_READERS
+                        || (nextPosition >= fileSize && pendingReads.isEmpty())) {
+                    long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - reportStarted);
+                    long speed = (reportBytes / 1024) / Math.max(elapsed, 1);
+                    Log.e(TAG, "!!! batch " + reportBlocks + " = " + reportBytes
+                            + "B in " + elapsed + "ms speed=" + speed + "MB/s queue="
+                            + outputQueue.size() + " pending=" + pendingReads.size());
+                    reportStarted = System.nanoTime();
+                    reportBytes = 0;
+                    reportBlocks = 0;
+                }
             }
         } catch (InterruptedException e) {
-            cancelFutures(pendingFutures);
+            cancelPendingReads(pendingReads);
             Thread.currentThread().interrupt();
             if (running.get()) {
                 readError = new IOException("SMB scheduler interrupted", e);
             }
         } catch (Exception e) {
-            cancelFutures(pendingFutures);
+            cancelPendingReads(pendingReads);
             if (running.get()) {
                 readError = e instanceof IOException ? (IOException) e :
                         new IOException("SMB scheduler failed", e);
@@ -297,12 +328,22 @@ public class SmbDataSource extends BaseDataSource {
             }
             running.set(false);
         } finally {
-            cancelFutures(pendingFutures);
+            cancelPendingReads(pendingReads);
             running.set(false);
             schedulerFinished = true;
-            Log.e(TAG, "!!! scheduler finished at " + pos +
-                    (readError != null ? " with error" : ""));
+            Log.e(TAG, "!!! scheduler finished at " + nextPosition
+                    + (readError != null ? " with error" : ""));
         }
+    }
+
+    private static void cancelPendingReads(List<PendingRead> pendingReads) {
+        if (pendingReads == null) return;
+        for (PendingRead pending : pendingReads) {
+            if (pending != null && pending.future != null && !pending.future.isDone()) {
+                pending.future.cancel(true);
+            }
+        }
+        pendingReads.clear();
     }
 
     private byte[] readFromReader(Reader r, long filePos, int length) throws IOException {
@@ -337,15 +378,6 @@ public class SmbDataSource extends BaseDataSource {
             totalGot += got;
         }
         return buffer;
-    }
-
-    private static void cancelFutures(Future<byte[]>[] futures) {
-        if (futures == null) return;
-        for (Future<byte[]> future : futures) {
-            if (future != null && !future.isDone()) {
-                future.cancel(true);
-            }
-        }
     }
 
     @Override
@@ -422,9 +454,13 @@ public class SmbDataSource extends BaseDataSource {
         schedulerThread = null;
         if (closingScheduler != null) closingScheduler.interrupt();
 
-        final ExecutorService closingExecutor = executor;
-        executor = null;
-        if (closingExecutor != null) closingExecutor.shutdownNow();
+        final ExecutorService[] closingExecutors = readerExecutors;
+        readerExecutors = new ExecutorService[NUM_READERS];
+        if (closingExecutors != null) {
+            for (ExecutorService service : closingExecutors) {
+                if (service != null) service.shutdownNow();
+            }
+        }
 
         final BlockingQueue<byte[]> closingQueue = queue;
         queue = null;
@@ -454,13 +490,16 @@ public class SmbDataSource extends BaseDataSource {
                 if (interrupted) Thread.currentThread().interrupt();
             }
 
-            if (closingExecutor != null) {
+            if (closingExecutors != null) {
                 boolean interrupted = false;
-                while (!closingExecutor.isTerminated()) {
-                    try {
-                        closingExecutor.awaitTermination(1, TimeUnit.SECONDS);
-                    } catch (InterruptedException e) {
-                        interrupted = true;
+                for (ExecutorService service : closingExecutors) {
+                    if (service == null) continue;
+                    while (!service.isTerminated()) {
+                        try {
+                            service.awaitTermination(1, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            interrupted = true;
+                        }
                     }
                 }
                 if (interrupted) Thread.currentThread().interrupt();
