@@ -83,6 +83,7 @@ public class SmbDataSource extends BaseDataSource {
 
     private byte[] currentBlock;
     private int currentBlockPos;
+    private volatile long lastQueueWaitLogNanos;
 
     public SmbDataSource() { super(true); }
 
@@ -353,7 +354,6 @@ public class SmbDataSource extends BaseDataSource {
         if (currentBlock == null || currentBlockPos >= currentBlock.length) {
             currentBlock = null;
             currentBlockPos = 0;
-            long lastQueueWaitLogNanos = 0;
 
             while (currentBlock == null) {
                 BlockingQueue<byte[]> inputQueue = queue;
@@ -467,10 +467,6 @@ public class SmbDataSource extends BaseDataSource {
             closeReaderResources(closingReaders);
             Log.e(TAG, "!!! close cleanup complete");
         };
-
-        boolean cleanupPending =
-                (closingScheduler != null && closingScheduler.isAlive()) ||
-                (closingExecutor != null && !closingExecutor.isTerminated());
 
         Thread cleanupThread = new Thread(cleanup, "SmbCleanup");
         cleanupThread.setDaemon(true);
