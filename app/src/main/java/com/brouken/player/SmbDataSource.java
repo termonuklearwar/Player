@@ -38,8 +38,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class SmbDataSource extends BaseDataSource {
 
     private static final String TAG = "SmbDataSource";
-    // Start with one ordered SMB stream instead of coordinating four independent sessions.
-    private static final int NUM_READERS = 1;
+    // Two ordered SMB streams overlap network waits while keeping the prefetch order deterministic.
+    private static final int NUM_READERS = 2;
     private static final int READ_BLOCK_SIZE = 1024 * 1024;
     private static final int PREFETCH_QUEUE_SIZE = 10;
     private static final int SMB_TIMEOUT_SECONDS = 15;
